@@ -577,10 +577,287 @@
   function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
   function escapeAttr(s) { return escapeHtml(s); }
 
+  // =========================================================================
+  //  BEAM — a musical pairing chirp (sound) hands off to a WebRTC file transfer.
+  //  Sound only carries a 16-bit code (rock-solid); the file flies peer-to-peer.
+  // =========================================================================
+  const ICE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }] };
+  const peerAvailable = () => typeof Peer !== 'undefined';
+  const randCode = () => { const a = new Uint8Array(2); crypto.getRandomValues ? crypto.getRandomValues(a) : (a[0] = (Date.now() >> 8) & 255, a[1] = Date.now() & 255); return ((a[0] << 8) | a[1]) || 1; };
+  const codeHexOf = (c) => c.toString(16).padStart(4, '0');
+  function micErrorMessage(err) {
+    if (err && err.name === 'NotAllowedError') return 'Microphone permission denied. Allow mic access and try again.';
+    if (location.protocol !== 'https:' && location.hostname !== 'localhost') return 'Microphone needs HTTPS. Open this page over https:// (or localhost).';
+    return 'Mic error: ' + (err && err.message || err);
+  }
+
+  // ---- mode toggle (Beam vs Sound-only) ----
+  let curMode = 'beam';
+  function applyMode() {
+    const beam = curMode === 'beam';
+    document.querySelectorAll('.beamView').forEach(e => { e.hidden = !beam; });
+    document.querySelectorAll('.offlineView').forEach(e => { e.hidden = beam; });
+  }
+  $('modeSeg').querySelectorAll('button').forEach(b => {
+    b.onclick = () => {
+      $('modeSeg').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', 'false'));
+      b.setAttribute('aria-pressed', 'true');
+      try { stopSend(); } catch (e) {} try { stopRecv(); } catch (e) {}
+      try { stopBeamSend(); } catch (e) {} try { stopBeamListen(); } catch (e) {}
+      curMode = b.dataset.mode;
+      $('modeHint').textContent = curMode === 'beam'
+        ? 'a chirp pairs the devices · the file flies over a direct link'
+        : 'pure data-over-sound · fully offline, best for tiny text';
+      applyMode();
+    };
+  });
+  applyMode();
+
+  // ---- BEAM SEND ----
+  let beamFile = null, beaming = false, beamPeer = null, chirpSrc = null;
+  const beamSendLog = $('beamSendLog');
+  const bDrop = $('beamDrop'), bFileInput = $('beamFileInput'), bFilebox = $('beamFilebox');
+  bDrop.onclick = () => bFileInput.click();
+  bFileInput.onchange = (e) => { if (e.target.files[0]) loadBeamFile(e.target.files[0]); };
+  ['dragover', 'dragenter'].forEach(ev => bDrop.addEventListener(ev, (e) => { e.preventDefault(); bDrop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach(ev => bDrop.addEventListener(ev, (e) => { e.preventDefault(); bDrop.classList.remove('drag'); }));
+  bDrop.addEventListener('drop', (e) => { if (e.dataTransfer.files[0]) loadBeamFile(e.dataTransfer.files[0]); });
+  $('beamFClear').onclick = () => { beamFile = null; bFilebox.classList.remove('show'); bDrop.style.display = ''; $('btnBeamSend').disabled = true; };
+
+  function loadBeamFile(file) {
+    beamFile = file;
+    $('beamFName').textContent = file.name;
+    $('beamFSub').textContent = fmtBytes(file.size);
+    bFilebox.classList.add('show'); bDrop.style.display = 'none';
+    $('btnBeamSend').disabled = false;
+    logTo(beamSendLog, 'Ready to beam ' + file.name + ' (' + fmtBytes(file.size) + ')');
+  }
+
+  $('btnBeamSend').onclick = () => beaming ? stopBeamSend() : startBeamSend();
+
+  async function startBeamSend() {
+    if (!beamFile) return;
+    try { await ensureAudio(); } catch (err) { logTo(beamSendLog, 'Audio error: ' + err.message); return; }
+    if (!peerAvailable()) { $('beamSendStat').textContent = '⚠️ Pairing library failed to load (need internet).'; $('beamSendProg').classList.add('show'); return; }
+    beaming = true;
+    const btn = $('btnBeamSend'); btn.classList.add('stop'); btn.innerHTML = '⏹ Stop';
+    $('beamSendProg').classList.add('show');
+    beamAttempt(0);
+  }
+
+  function beamAttempt(tries) {
+    if (!beaming) return;
+    const code = randCode(), hex = codeHexOf(code);
+    beamPeer = new Peer('chrpy-' + hex, { config: ICE });
+    beamPeer.on('open', () => { logTo(beamSendLog, 'Pairing as chrpy-' + hex + ' — playing chirp'); startChirp(code); $('beamSendStat').textContent = '🎵 Playing the pairing chirp — hold near the other device…'; });
+    beamPeer.on('connection', (conn) => {
+      stopChirp();
+      $('beamSendStat').textContent = '🤝 Device found — connecting…';
+      conn.on('open', () => beamSendFile(conn));
+      conn.on('error', (e) => logTo(beamSendLog, 'Link error: ' + (e.type || e)));
+    });
+    beamPeer.on('error', (e) => {
+      if (e.type === 'unavailable-id' && tries < 6) { try { beamPeer.destroy(); } catch (x) {} beamAttempt(tries + 1); return; }
+      logTo(beamSendLog, 'Pairing error: ' + e.type);
+      if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
+        $('beamSendStat').textContent = '⚠️ Couldn’t reach the pairing server — check the internet.';
+        stopBeamSend();
+      }
+    });
+  }
+
+  function startChirp(code) {
+    const phrase = Tune.encodeCode(code, sampleRate, 0.9);
+    const gapN = Math.round(0.4 * sampleRate);
+    const data = new Float32Array(phrase.length + gapN); data.set(phrase, 0);
+    const ab = audioCtx.createBuffer(1, data.length, sampleRate); ab.getChannelData(0).set(data);
+    const src = audioCtx.createBufferSource(); src.buffer = ab; src.loop = true; src.connect(audioCtx.destination); src.start();
+    chirpSrc = src; $('eqBeamSend').classList.add('live');
+  }
+  function stopChirp() { if (chirpSrc) { try { chirpSrc.stop(); } catch (e) {} chirpSrc = null; } $('eqBeamSend').classList.remove('live'); }
+
+  function beamBackpressure(conn) {
+    return new Promise((res) => {
+      const dc = conn.dataChannel;
+      if (!dc) { setTimeout(res, 0); return; }
+      const tick = () => { if (!beaming || dc.bufferedAmount < (1 << 20)) res(); else setTimeout(tick, 25); };
+      tick();
+    });
+  }
+
+  async function beamSendFile(conn) {
+    const size = beamFile.size, CH = 16384;
+    $('beamSendStat').textContent = 'Sending…';
+    try {
+      conn.send({ kind: 'meta', name: beamFile.name, size, mime: beamFile.type || '' });
+      let sent = 0;
+      for (let off = 0; off < size && beaming; off += CH) {
+        const u = new Uint8Array(await beamFile.slice(off, Math.min(off + CH, size)).arrayBuffer());
+        conn.send({ kind: 'chunk', buf: u });
+        sent += u.length;
+        const pct = size ? Math.round(sent / size * 100) : 100;
+        $('beamSendBar').style.width = pct + '%'; $('beamSendPct').textContent = pct + '%';
+        $('beamSendStat').textContent = 'Sending… ' + fmtBytes(sent) + ' / ' + fmtBytes(size);
+        await beamBackpressure(conn);
+      }
+      if (!beaming) return;
+      conn.send({ kind: 'done' });
+      $('beamSendBar').style.width = '100%'; $('beamSendPct').textContent = '100%';
+      $('beamSendStat').textContent = '✅ Sent ' + fmtBytes(size) + '!';
+      logTo(beamSendLog, '✅ Sent ' + beamFile.name);
+      setTimeout(() => stopBeamSend(true), 2000);
+    } catch (err) { logTo(beamSendLog, 'Send failed: ' + (err.message || err)); }
+  }
+
+  function stopBeamSend(done) {
+    beaming = false; stopChirp();
+    if (beamPeer) { try { beamPeer.destroy(); } catch (e) {} beamPeer = null; }
+    const btn = $('btnBeamSend'); btn.classList.remove('stop'); btn.innerHTML = '🎵 Play pairing chirp';
+    if (!done) $('beamSendStat').textContent = 'Stopped';
+  }
+
+  // ---- BEAM RECEIVE ----
+  let beamListening = false, pairing = false, recvPeer = null, recvConn = null, incoming = null;
+  let bMicStream = null, bMicSrc = null, bProc = null, beamDec = null;
+  const beamRecvLog = $('beamRecvLog');
+
+  $('btnBeamRecv').onclick = () => beamListening ? stopBeamListen() : startBeamListen();
+
+  async function startBeamListen() {
+    try { await ensureAudio(); } catch (err) { beamRecvError('Audio error: ' + err.message); return; }
+    if (!peerAvailable()) { beamRecvError('Pairing library failed to load (need internet).'); return; }
+    try {
+      bMicStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }, video: false });
+    } catch (err) { beamRecvError(micErrorMessage(err)); return; }
+
+    beamListening = true; pairing = false; incoming = null;
+    $('beamResult').classList.remove('show');
+    const btn = $('btnBeamRecv'); btn.classList.add('stop'); btn.innerHTML = '⏹ Stop listening';
+    $('beamRecvLive').classList.add('show'); $('beamRecvProg').classList.add('show');
+    $('beamMicState').textContent = 'listening';
+    $('beamRName').textContent = 'Listening…'; $('beamRSub').textContent = 'Waiting to hear the pairing chirp';
+    $('beamRecvBar').style.width = '0%'; $('beamRecvPct').textContent = ''; $('beamRecvStat').textContent = '';
+    logTo(beamRecvLog, 'Listening for a pairing chirp…');
+    armMic();
+  }
+
+  function armMic() {
+    beamDec = Tune.createDecoder(sampleRate, (code) => onHeardCode(code));
+    bMicSrc = audioCtx.createMediaStreamSource(bMicStream);
+    bProc = (audioCtx.createScriptProcessor || audioCtx.createJavaScriptNode).call(audioCtx, 4096, 1, 1);
+    bProc.onaudioprocess = (e) => {
+      const input = e.inputBuffer.getChannelData(0);
+      let s = 0; for (let i = 0; i < input.length; i += 16) s += input[i] * input[i];
+      $('beamMicBar').style.width = Math.min(100, Math.sqrt(s / (input.length / 16)) * 320) + '%';
+      if (beamDec && !pairing) { try { beamDec.push(input); } catch (x) {} }
+    };
+    bMicSrc.connect(bProc); bProc.connect(audioCtx.destination);
+  }
+  function disarmMic() {
+    if (bProc) { bProc.disconnect(); bProc.onaudioprocess = null; bProc = null; }
+    if (bMicSrc) { bMicSrc.disconnect(); bMicSrc = null; }
+    beamDec = null; $('beamMicBar').style.width = '0%';
+  }
+
+  function onHeardCode(code) {
+    if (pairing) return;
+    pairing = true;
+    const hex = codeHexOf(code);
+    logTo(beamRecvLog, '🎶 Heard pairing chirp chrpy-' + hex);
+    $('beamMicState').textContent = 'paired';
+    $('beamRName').textContent = 'Pairing…'; $('beamRSub').textContent = 'Heard the chirp — connecting…';
+    disarmMic();
+    recvPeer = new Peer({ config: ICE });
+    recvPeer.on('open', () => {
+      const conn = recvPeer.connect('chrpy-' + hex, { reliable: true });
+      recvConn = conn;
+      conn.on('open', () => { $('beamRSub').textContent = 'Connected — receiving…'; });
+      conn.on('data', onBeamData);
+      conn.on('error', (e) => logTo(beamRecvLog, 'Link error: ' + (e.type || e)));
+    });
+    recvPeer.on('error', (e) => {
+      logTo(beamRecvLog, 'Pairing error: ' + e.type);
+      if (e.type === 'peer-unavailable') {
+        $('beamRSub').textContent = 'No match for that chirp — still listening…';
+        try { recvPeer.destroy(); } catch (x) {} recvPeer = null;
+        pairing = false;
+        if (beamListening) armMic();
+      } else if (['network', 'server-error', 'socket-error'].includes(e.type)) {
+        beamRecvError('Couldn’t reach the pairing server — check the internet.');
+        stopBeamListen();
+      }
+    });
+  }
+
+  function onBeamData(d) {
+    if (!d) return;
+    if (d.kind === 'meta') {
+      incoming = { name: d.name, size: d.size, mime: d.mime, parts: [], got: 0 };
+      $('beamRName').textContent = d.name;
+      $('beamRSub').textContent = fmtBytes(d.size) + ' · over a direct link';
+      $('beamRecvStat').textContent = '0 / ' + fmtBytes(d.size);
+    } else if (d.kind === 'chunk') {
+      if (!incoming) return;
+      const u = d.buf instanceof Uint8Array ? d.buf : new Uint8Array(d.buf);
+      incoming.parts.push(u); incoming.got += u.length;
+      const pct = incoming.size ? Math.round(incoming.got / incoming.size * 100) : 0;
+      $('beamRecvBar').style.width = pct + '%'; $('beamRecvPct').textContent = pct + '%';
+      $('beamRecvStat').textContent = fmtBytes(incoming.got) + ' / ' + fmtBytes(incoming.size);
+    } else if (d.kind === 'done') {
+      finishBeamRecv();
+    }
+  }
+
+  function finishBeamRecv() {
+    if (!incoming) return;
+    const out = new Uint8Array(incoming.got); let o = 0;
+    for (const p of incoming.parts) { out.set(p, o); o += p.length; }
+    logTo(beamRecvLog, '✅ Received ' + incoming.name + ' (' + fmtBytes(out.length) + ')');
+    showBeamResult(incoming.name, out);
+    beamListening = false;
+    const btn = $('btnBeamRecv'); btn.classList.remove('stop'); btn.innerHTML = '🎤 Listen for a chirp';
+    $('beamMicState').textContent = 'done';
+    setTimeout(() => { try { recvConn && recvConn.close(); } catch (e) {} try { recvPeer && recvPeer.destroy(); } catch (e) {} recvConn = null; recvPeer = null; }, 1200);
+  }
+
+  function stopBeamListen() {
+    beamListening = false;
+    disarmMic();
+    if (bMicStream) { bMicStream.getTracks().forEach(t => t.stop()); bMicStream = null; }
+    if (recvPeer && !recvConn) { try { recvPeer.destroy(); } catch (e) {} recvPeer = null; }
+    const btn = $('btnBeamRecv'); btn.classList.remove('stop'); btn.innerHTML = '🎤 Listen for a chirp';
+    if (!recvConn) { $('beamMicState').textContent = 'off'; $('beamRName').textContent = 'Listening…'; $('beamRSub').textContent = 'Waiting to hear the pairing chirp'; }
+    logTo(beamRecvLog, 'Stopped.');
+  }
+
+  function showBeamResult(name, bytes) {
+    const box = $('beamResult');
+    const type = mimeFor(name);
+    const blob = new Blob([bytes], { type });
+    const url = URL.createObjectURL(blob);
+    let preview = '';
+    if (type.startsWith('image/')) preview = '<div class="preview"><img src="' + url + '" alt="received image" /></div>';
+    else if (type.startsWith('text/') || type === 'application/json') {
+      let txt = ''; try { txt = new TextDecoder().decode(bytes.subarray(0, 4000)); } catch (e) {}
+      preview = '<div class="preview"><pre></pre></div>';
+      setTimeout(() => { const pre = box.querySelector('pre'); if (pre) pre.textContent = txt; }, 0);
+    }
+    box.innerHTML =
+      '<div class="resultcard"><div class="ttl">✅ File received</div>' +
+      '<div class="sub">' + escapeHtml(name) + ' · ' + fmtBytes(bytes.length) + '</div>' + preview +
+      '<a class="dl" href="' + url + '" download="' + escapeAttr(name) + '">⬇️ Save “' + escapeHtml(name) + '”</a></div>';
+    box.classList.add('show');
+  }
+  function beamRecvError(msg) {
+    const box = $('beamResult');
+    box.innerHTML = '<div class="resultcard bad"><div class="ttl">⚠️ Couldn’t receive</div><div class="sub">' + escapeHtml(msg) + '</div></div>';
+    box.classList.add('show');
+  }
+
   // ---- keep screen awake while transferring (best effort) -----------------
   let wakeLock = null;
   async function requestWake() { try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (sending || listening)) requestWake(); });
-  ['btnSend', 'btnRecv'].forEach(id => $(id).addEventListener('click', requestWake));
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (sending || listening || beaming || beamListening)) requestWake(); });
+  ['btnSend', 'btnRecv', 'btnBeamSend', 'btnBeamRecv'].forEach(id => $(id).addEventListener('click', requestWake));
 
 })();

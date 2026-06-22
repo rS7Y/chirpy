@@ -53,6 +53,9 @@
   .tab[aria-selected="true"] { background: var(--bg-elev2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
   .tab .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; opacity: .0; }
 
+  .modebar { display: flex; align-items: center; gap: 10px; margin: -6px 0 16px; flex-wrap: wrap; }
+  .modehint { color: var(--muted); font-size: 12px; }
+
   .card {
     background: var(--bg-elev); border: 1px solid var(--line);
     border-radius: var(--radius); padding: 18px; box-shadow: var(--shadow);
@@ -161,8 +164,50 @@
     <button class="tab" id="tabRecv" role="tab" aria-selected="false">📥 Receive</button>
   </div>
 
+  <div class="modebar">
+    <div class="seg" id="modeSeg">
+      <button data-mode="beam" aria-pressed="true">⚡ Beam</button>
+      <button data-mode="offline" aria-pressed="false">📻 Sound-only</button>
+    </div>
+    <span class="modehint" id="modeHint">a chirp pairs the devices · the file flies over a direct link</span>
+  </div>
+
   <!-- ============ SEND ============ -->
   <section class="panel active card" id="panelSend" role="tabpanel">
+
+    <div class="beamView">
+      <h2>1 · Choose a file</h2>
+      <div class="drop" id="beamDrop">
+        <div class="big">📁</div>
+        <div>Tap to choose a file</div>
+        <div class="hint">any size · it flies over a direct device link</div>
+      </div>
+      <input type="file" id="beamFileInput" class="hidden" />
+      <div class="filebox" id="beamFilebox">
+        <div class="fi">📄</div>
+        <div class="meta"><div class="nm" id="beamFName">—</div><div class="sub" id="beamFSub">—</div></div>
+        <div class="x" id="beamFClear" title="Remove">✕</div>
+      </div>
+
+      <h2 style="margin-top:20px">2 · Sing to the other device</h2>
+      <button class="primary" id="btnBeamSend" disabled>🎵 Play pairing chirp</button>
+
+      <div class="prog" id="beamSendProg">
+        <div class="eq" id="eqBeamSend"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+        <div class="bar"><i id="beamSendBar"></i></div>
+        <div class="progmeta"><span id="beamSendStat">Idle</span><span class="pct" id="beamSendPct"></span></div>
+      </div>
+
+      <div class="note">
+        Tap play, then hold this device's speaker near the other device's mic (it should be on <b>Receive → Listen</b>).
+        You'll hear a little melody — that's the pairing code. Once they find each other, the file flies over a
+        <b>direct device-to-device link</b>, any size. Both devices need to be online; the file itself goes
+        peer-to-peer, not through a server.
+      </div>
+      <div class="log" id="beamSendLog"></div>
+    </div>
+
+    <div class="offlineView" hidden>
     <h2>1 · Choose a file</h2>
     <div class="drop" id="drop">
       <div class="big">📁</div>
@@ -225,10 +270,43 @@
       <br><b>⚡ Turbo</b> is ~8× faster but likes the devices close and a quiet-ish room; switch to <b>🛡️ Safe</b> if a transfer won't finish.
     </div>
     <div class="log" id="sendLog"></div>
+    </div>
   </section>
 
   <!-- ============ RECEIVE ============ -->
   <section class="panel card" id="panelRecv" role="tabpanel">
+
+    <div class="beamView">
+      <h2>Receive a file</h2>
+      <button class="primary" id="btnBeamRecv">🎤 Listen for a chirp</button>
+
+      <div class="prog" id="beamRecvLive">
+        <div class="progmeta" style="margin-top:14px"><span>Microphone</span><span id="beamMicState" class="pill">off</span></div>
+        <div class="meter"><i id="beamMicBar"></i></div>
+      </div>
+
+      <div class="prog" id="beamRecvProg">
+        <div class="row" style="margin-top:16px; gap:10px">
+          <div class="fi" style="font-size:22px">📄</div>
+          <div class="meta" style="flex:1; min-width:0">
+            <div class="nm" id="beamRName" style="font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">Listening…</div>
+            <div class="sub" id="beamRSub" style="color:var(--muted); font-size:13px">Waiting to hear the pairing chirp</div>
+          </div>
+        </div>
+        <div class="bar" style="margin-top:12px"><i id="beamRecvBar"></i></div>
+        <div class="progmeta"><span id="beamRecvStat"></span><span class="pct" id="beamRecvPct"></span></div>
+      </div>
+
+      <div class="result" id="beamResult"></div>
+
+      <div class="note">
+        Tap Listen and allow the mic, then hold near the sending device. When you hear its melody, Chirpy
+        pairs automatically and pulls the file over a direct link.
+      </div>
+      <div class="log" id="beamRecvLog"></div>
+    </div>
+
+    <div class="offlineView" hidden>
     <h2>Listen for an incoming file</h2>
     <button class="primary" id="btnRecv">🎤 Start listening</button>
 
@@ -256,15 +334,18 @@
       no need to match settings. It fills in missing pieces over repeated passes, so just keep listening.
     </div>
     <div class="log" id="recvLog"></div>
+    </div>
   </section>
 
   <footer>
-    🐦 Chirpy · data-over-sound · <span class="pill">⚡ Turbo modem</span> + <span class="pill">ggwave</span> · works offline
+    🐦 Chirpy · a chirp pairs the devices · the file flies <span class="pill">peer-to-peer</span>
   </footer>
 </div>
 
+<script src="peerjs.min.js"></script>
 <script src="ggwave.js"></script>
 <script src="turbo.js"></script>
+<script src="tune.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
