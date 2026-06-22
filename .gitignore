@@ -1,0 +1,5 @@
+chirpy-cert.pem
+chirpy-key.pem
+.DS_Store
+_preview_server.py
+.claude/
