@@ -100,22 +100,36 @@
     return (c ^ 0xFFFFFFFF) >>> 0;
   }
 
+  // ---- gzip (CompressionStream; iOS Safari 16.4+ / modern Chrome) ----------
+  const COMPRESSION_OK = typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined';
+  async function gzip(bytes) {
+    const cs = new CompressionStream('gzip');
+    const w = cs.writable.getWriter(); w.write(bytes); w.close();
+    return new Uint8Array(await new Response(cs.readable).arrayBuffer());
+  }
+  async function gunzip(bytes) {
+    const ds = new DecompressionStream('gzip');
+    const w = ds.writable.getWriter(); w.write(bytes); w.close();
+    return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+  }
+
   // ---- frame builders / parsers ------------------------------------------
-  // Manifest: [MAGIC, TYPE, sid:u16, totalChunks:u16, chunkSize:u16, fileSize:u32,
-  //            crc32:u32, nameLen:u8, name:utf8...]
+  // Manifest: [MAGIC, TYPE, sid:u16, totalChunks:u16, chunkSize:u16, xferSize:u32,
+  //            crc32:u32, flags:u8 (bit0=gzip), nameLen:u8, name:utf8...]
   function buildManifest(m) {
     const nameBytes = new TextEncoder().encode(m.name).slice(0, MAX_NAME);
-    const buf = new Uint8Array(17 + nameBytes.length);
+    const buf = new Uint8Array(18 + nameBytes.length);
     const dv = new DataView(buf.buffer);
     dv.setUint8(0, MAGIC);
     dv.setUint8(1, TYPE_MANIFEST);
     dv.setUint16(2, m.sid);
     dv.setUint16(4, m.totalChunks);
     dv.setUint16(6, CHUNK_DATA);
-    dv.setUint32(8, m.fileSize);
-    dv.setUint32(12, m.crc);
-    dv.setUint8(16, nameBytes.length);
-    buf.set(nameBytes, 17);
+    dv.setUint32(8, m.xferSize);     // size of the transmitted byte stream (compressed if gzipped)
+    dv.setUint32(12, m.crc);         // crc32 of that transmitted stream
+    dv.setUint8(16, m.flags & 0xff); // bit0 = gzip
+    dv.setUint8(17, nameBytes.length);
+    buf.set(nameBytes, 18);
     return buf;
   }
   function buildData(sid, index, chunkBytes) {
@@ -133,12 +147,13 @@
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
     const type = bytes[1];
     if (type === TYPE_MANIFEST) {
-      if (bytes.length < 17) return null;
-      const nameLen = dv.getUint8(16);
-      const name = new TextDecoder().decode(bytes.subarray(17, 17 + nameLen)) || 'file';
+      if (bytes.length < 18) return null;
+      const flags = dv.getUint8(16);
+      const nameLen = dv.getUint8(17);
+      const name = new TextDecoder().decode(bytes.subarray(18, 18 + nameLen)) || 'file';
       return {
         type, sid: dv.getUint16(2), totalChunks: dv.getUint16(4), chunkSize: dv.getUint16(6),
-        fileSize: dv.getUint32(8), crc: dv.getUint32(12), name,
+        xferSize: dv.getUint32(8), crc: dv.getUint32(12), flags, name,
       };
     }
     if (type === TYPE_DATA) {
@@ -152,6 +167,7 @@
   const $ = (id) => document.getElementById(id);
   const fmtBytes = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(2) + ' MB';
   const fmtTime = (s) => {
+    if (s < 1) return '<1s';
     s = Math.round(s);
     return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
   };
@@ -180,10 +196,11 @@
   //  SEND
   // =========================================================================
   const sendLog = $('sendLog');
-  let curFile = null;       // { name, bytes:Uint8Array }
+  let curFile = null;       // { name, raw:Uint8Array, xfer?:{bytes,flags} }
   let sending = false;
   let curSource = null;
   let curSpeed = 'FAST';
+  let curEngine = 'turbo';  // 'turbo' (fast custom modem) | 'safe' (ggwave)
 
   // file selection
   const fileInput = $('fileInput'), drop = $('drop'), filebox = $('filebox');
@@ -192,41 +209,70 @@
   ['dragover', 'dragenter'].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('drag'); }));
   ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('drag'); }));
   drop.addEventListener('drop', (e) => { if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]); });
-  $('fClear').onclick = () => { curFile = null; filebox.classList.remove('show'); drop.style.display = ''; $('btnSend').disabled = true; updateEta(); };
+  $('fClear').onclick = () => { curFile = null; filebox.classList.remove('show'); drop.style.display = ''; $('btnSend').disabled = true; };
 
   async function loadFile(file) {
     const buf = new Uint8Array(await file.arrayBuffer());
-    curFile = { name: file.name, bytes: buf };
+    curFile = { name: file.name, raw: buf, xfer: null };
     $('fName').textContent = file.name;
-    const chunks = Math.max(1, Math.ceil(buf.length / CHUNK_DATA));
-    $('fSub').textContent = fmtBytes(buf.length) + ' · ' + chunks + ' chunk' + (chunks > 1 ? 's' : '');
+    $('fSub').textContent = fmtBytes(buf.length) + ' · preparing…';
     filebox.classList.add('show');
     drop.style.display = 'none';
     $('btnSend').disabled = false;
-    updateEta();
+    refreshEta();
     logTo(sendLog, 'Loaded ' + file.name + ' (' + fmtBytes(buf.length) + ')');
   }
 
-  // speed selector
+  // Prepare the bytes we'll actually transmit: gzip if it's enabled, available, and a win.
+  async function prepareXfer() {
+    const raw = curFile.raw;
+    let bytes = raw, flags = 0;
+    if ($('compress').checked && COMPRESSION_OK) {
+      try { const gz = await gzip(raw); if (gz.length < raw.length) { bytes = gz; flags = 1; } } catch (e) {}
+    }
+    return { bytes, flags };
+  }
+
+  // effective B/s (incl. overhead) and inter-frame gap, per engine
+  const RATE = { NORMAL: 10.0, FAST: 14.6, FASTEST: 27.1, TURBO: 208 };
+  const gapForEngine = () => (curEngine === 'turbo' ? 0.05 : GAP_SEC);
+  const effRate = () => (curEngine === 'turbo' ? RATE.TURBO : RATE[curSpeed]);
+
+  // engine selector (Turbo = fast multi-tone modem, Safe = ggwave)
+  $('engineSeg').querySelectorAll('button').forEach(b => {
+    b.onclick = () => {
+      $('engineSeg').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', 'false'));
+      b.setAttribute('aria-pressed', 'true');
+      curEngine = b.dataset.engine;
+      $('safeOpts').style.display = curEngine === 'safe' ? '' : 'none';
+      $('enginePill').textContent = curEngine === 'turbo' ? '~250 B/s' : 'robust';
+      refreshEta();
+    };
+  });
+  // speed selector (Safe only)
   $('speedSeg').querySelectorAll('button').forEach(b => {
     b.onclick = () => {
       $('speedSeg').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', 'false'));
       b.setAttribute('aria-pressed', 'true');
       curSpeed = b.dataset.speed;
-      updateEta();
+      refreshEta();
     };
   });
-  $('ultra').onchange = updateEta;
+  $('ultra').onchange = refreshEta;
+  $('compress').onchange = () => { if (curFile) curFile.xfer = null; refreshEta(); };
 
-  // Rough per-pass ETA from measured per-byte rates (avoids encoding every frame just to time it).
-  const RATE = { NORMAL: 10.0, FAST: 14.6, FASTEST: 27.1 }; // effective data B/s incl. overhead
-  function updateEta() {
-    if (!curFile) { $('fSub') && null; return; }
-    const chunks = Math.max(1, Math.ceil(curFile.bytes.length / CHUNK_DATA));
-    const bytesPerPass = chunks * CHUNK_DATA;
-    const passSec = bytesPerPass / RATE[curSpeed] + chunks * GAP_SEC;
-    const sub = $('fSub');
-    sub.textContent = fmtBytes(curFile.bytes.length) + ' · ' + chunks + ' chunk' + (chunks > 1 ? 's' : '') +
+  // Rough per-pass ETA. Compresses first (if enabled) so the chunk count is exact.
+  let etaToken = 0;
+  async function refreshEta() {
+    if (!curFile) return;
+    const mine = ++etaToken;
+    const xfer = await prepareXfer();
+    if (mine !== etaToken || !curFile) return; // a newer call superseded this one
+    curFile.xfer = xfer;
+    const total = Math.max(1, Math.ceil(xfer.bytes.length / CHUNK_DATA));
+    const passSec = xfer.bytes.length / effRate() + total * gapForEngine();
+    const from = (xfer.flags & 1) ? ' (from ' + fmtBytes(curFile.raw.length) + ')' : '';
+    $('fSub').textContent = fmtBytes(xfer.bytes.length) + from + ' · ' + total + ' chunk' + (total > 1 ? 's' : '') +
       ' · ~' + fmtTime(passSec) + '/pass';
   }
 
@@ -244,6 +290,11 @@
     try { await ensureAudio(); }
     catch (err) { logTo(sendLog, 'Audio error: ' + err.message); return; }
 
+    // prepare the bytes we'll actually transmit (compress if applicable)
+    const xfer = curFile.xfer || await prepareXfer();
+    curFile.xfer = xfer;
+    const bytes = xfer.bytes, flags = xfer.flags;
+
     sending = true;
     const btn = $('btnSend');
     btn.classList.add('stop');
@@ -251,15 +302,21 @@
     $('sendProg').classList.add('show');
     $('eqSend').classList.add('live');
 
-    const bytes = curFile.bytes;
     const total = Math.max(1, Math.ceil(bytes.length / CHUNK_DATA));
     const sid = randSid();
-    const ultra = $('ultra').checked;
-    const proto = protocolId(curSpeed, ultra);
-    const volume = parseInt($('vol').value, 10);
-    const manifest = buildManifest({ sid, totalChunks: total, fileSize: bytes.length, crc: crc32(bytes), name: curFile.name });
+    const engine = curEngine;
+    const gapSec = gapForEngine();
+    const manifest = buildManifest({ sid, totalChunks: total, xferSize: bytes.length, crc: crc32(bytes), flags, name: curFile.name });
 
-    logTo(sendLog, 'Transmitting "' + curFile.name + '" · ' + total + ' chunks · ' + curSpeed.toLowerCase() + (ultra ? ' · silent' : ''));
+    // engine-specific encoder: ggwave (safe) or the Turbo multi-tone modem
+    let proto = null, ggVol = 0, turboAmp = 0;
+    if (engine === 'safe') { proto = protocolId(curSpeed, $('ultra').checked); ggVol = parseInt($('vol').value, 10); }
+    else { turboAmp = Math.max(0.3, Math.min(0.97, parseInt($('vol').value, 10) / 30)); }
+    const encodeFrameAudio = (payload) =>
+      engine === 'safe' ? encodeToFloat32(payload, proto, ggVol) : Turbo.encodeFrame(payload, sampleRate, turboAmp);
+
+    const tag = engine === 'turbo' ? 'turbo' : (curSpeed.toLowerCase() + ($('ultra').checked ? ' · silent' : ''));
+    logTo(sendLog, 'Transmitting "' + curFile.name + '" · ' + total + ' chunks · ' + tag + ((flags & 1) ? ' · gzip' : ''));
 
     // Build one pass: manifest, then chunks with the manifest re-injected periodically.
     function buildPass() {
@@ -287,7 +344,7 @@
       }
 
       let wave;
-      try { wave = encodeToFloat32(payload, proto, volume); }
+      try { wave = encodeFrameAudio(payload); }
       catch (err) { logTo(sendLog, 'Encode error: ' + err.message); stopSend(); return; }
 
       const ab = audioCtx.createBuffer(1, wave.length, sampleRate);
@@ -298,7 +355,6 @@
       curSource = src;
 
       // progress reflects coverage within the current pass
-      const done = item.kind === 'D' ? item.i + 1 : 0;
       if (item.kind === 'D') {
         const pct = Math.round(((item.i + 1) / total) * 100);
         $('sendBar').style.width = pct + '%';
@@ -306,7 +362,7 @@
       }
       $('sendStat').textContent = 'Pass ' + pass + ' · ' + label;
 
-      src.onended = () => { if (sending) setTimeout(playNext, GAP_SEC * 1000); };
+      src.onended = () => { if (sending) setTimeout(playNext, gapSec * 1000); };
       try { src.start(); } catch (err) { logTo(sendLog, 'Playback error: ' + err.message); stopSend(); }
     };
     playNext();
@@ -328,7 +384,7 @@
   // =========================================================================
   const recvLog = $('recvLog');
   let listening = false;
-  let micStream = null, micSource = null, processor = null;
+  let micStream = null, micSource = null, processor = null, turboDec = null;
   const sessions = new Map();   // sid -> { manifest?, chunks:Map(idx->Uint8Array), done }
   let activeSid = null;
 
@@ -361,6 +417,9 @@
     $('micState').textContent = 'listening';
     logTo(recvLog, 'Listening… keep the sender close.');
 
+    // run BOTH decoders so the receiver auto-detects whichever engine the sender used
+    turboDec = Turbo.createDecoder(sampleRate, (payload) => handleFrame(payload));
+
     micSource = audioCtx.createMediaStreamSource(micStream);
     const bufSize = 4096;
     processor = (audioCtx.createScriptProcessor || audioCtx.createJavaScriptNode).call(audioCtx, bufSize, 1, 1);
@@ -372,9 +431,10 @@
       const rms = Math.sqrt(sum / (input.length / 16));
       $('micBar').style.width = Math.min(100, rms * 320) + '%';
 
-      let payload;
-      try { payload = decodeBlock(input); } catch (err) { return; }
-      if (payload) handleFrame(payload);
+      // ggwave (Safe) path
+      try { const payload = decodeBlock(input); if (payload) handleFrame(payload); } catch (err) {}
+      // Turbo path (the modem buffers internally)
+      if (turboDec) { try { turboDec.push(input); } catch (err) {} }
     };
     micSource.connect(processor);
     processor.connect(audioCtx.destination); // required for the callback to fire; we emit no output
@@ -385,6 +445,7 @@
     if (processor) { processor.disconnect(); processor.onaudioprocess = null; processor = null; }
     if (micSource) { micSource.disconnect(); micSource = null; }
     if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+    turboDec = null;
     const btn = $('btnRecv');
     btn.classList.remove('stop');
     btn.innerHTML = '🎤 Start listening';
@@ -408,7 +469,7 @@
     if (f.type === TYPE_MANIFEST) {
       if (!s.manifest) {
         s.manifest = f;
-        logTo(recvLog, 'Incoming: "' + f.name + '" · ' + fmtBytes(f.fileSize) + ' · ' + f.totalChunks + ' chunks');
+        logTo(recvLog, 'Incoming: "' + f.name + '" · ' + fmtBytes(f.xferSize) + ' · ' + f.totalChunks + ' chunks');
       }
       if (activeSid !== f.sid) { activeSid = f.sid; }
     } else if (f.type === TYPE_DATA) {
@@ -429,7 +490,7 @@
       const have = s.chunks.size, total = m.totalChunks;
       const pct = Math.round((have / total) * 100);
       $('rName').textContent = m.name;
-      $('rSub').textContent = fmtBytes(m.fileSize) + ' · receiving over sound';
+      $('rSub').textContent = fmtBytes(m.xferSize) + ' · receiving over sound';
       $('recvBar').style.width = pct + '%';
       $('recvPct').textContent = pct + '%';
       $('recvStat').textContent = have + ' / ' + total + ' chunks';
@@ -444,24 +505,32 @@
     if (s.chunks.size < s.manifest.totalChunks) return;
 
     const m = s.manifest;
-    const out = new Uint8Array(m.fileSize);
+    const out = new Uint8Array(m.xferSize);
     for (let i = 0; i < m.totalChunks; i++) {
       const c = s.chunks.get(i);
       if (!c) return; // not actually complete
-      out.set(c.subarray(0, Math.min(c.length, m.fileSize - i * m.chunkSize)), i * m.chunkSize);
+      out.set(c.subarray(0, Math.min(c.length, m.xferSize - i * m.chunkSize)), i * m.chunkSize);
     }
-    const crc = crc32(out);
-    if (crc === m.crc) {
-      s.done = true;
-      logTo(recvLog, '✅ Complete & verified: ' + m.name);
-      showResult(m.name, out, true);
-    } else {
-      // Near-impossible (ggwave FEC-validates every frame). Drop chunks and re-collect on the next pass.
+    if (crc32(out) !== m.crc) {
+      // Each frame is integrity-checked, so this is rare. Drop chunks and re-collect on the next pass.
       logTo(recvLog, '⚠️ Checksum mismatch — re-collecting; keep the sender playing.');
       s.chunks.clear();
       $('recvBar').style.width = '0%';
       $('recvPct').textContent = '0%';
+      return;
     }
+    s.done = true;
+    finalize(m, out);
+  }
+
+  async function finalize(m, xferBytes) {
+    let fileBytes = xferBytes;
+    if (m.flags & 1) {
+      try { fileBytes = await gunzip(xferBytes); }
+      catch (err) { logTo(recvLog, 'Decompress failed: ' + (err.message || err)); }
+    }
+    logTo(recvLog, '✅ Complete & verified: ' + m.name);
+    showResult(m.name, fileBytes, true);
   }
 
   // ---- result / download --------------------------------------------------

@@ -178,20 +178,34 @@
 
     <h2 style="margin-top:20px">2 · Tune the sound</h2>
     <div class="row">
-      <span class="lbl">Speed</span>
-      <div class="seg" id="speedSeg">
-        <button data-speed="NORMAL">Normal</button>
-        <button data-speed="FAST" aria-pressed="true">Fast</button>
-        <button data-speed="FASTEST">Fastest</button>
+      <span class="lbl">Engine</span>
+      <div class="seg" id="engineSeg">
+        <button data-engine="turbo" aria-pressed="true">⚡ Turbo</button>
+        <button data-engine="safe">🛡️ Safe</button>
+      </div>
+      <span class="pill" id="enginePill">~250 B/s</span>
+    </div>
+    <div id="safeOpts" style="display:none">
+      <div class="row">
+        <span class="lbl">Speed</span>
+        <div class="seg" id="speedSeg">
+          <button data-speed="NORMAL">Normal</button>
+          <button data-speed="FAST" aria-pressed="true">Fast</button>
+          <button data-speed="FASTEST">Fastest</button>
+        </div>
+      </div>
+      <div class="row">
+        <span class="lbl">Band</span>
+        <label class="toggle"><input type="checkbox" id="ultra" /><span class="tk"></span> 🔇 Silent (ultrasound)</label>
       </div>
     </div>
     <div class="row">
-      <span class="lbl">Mode</span>
-      <label class="toggle"><input type="checkbox" id="ultra" /><span class="tk"></span> 🔇 Silent (ultrasound)</label>
+      <span class="lbl">Compress</span>
+      <label class="toggle"><input type="checkbox" id="compress" checked /><span class="tk"></span> 🗜️ Shrink first (faster for text)</label>
     </div>
     <div class="row">
       <span class="lbl">Volume</span>
-      <input type="range" id="vol" min="4" max="80" value="25" />
+      <input type="range" id="vol" min="4" max="80" value="35" />
     </div>
 
     <button class="primary" id="btnSend" disabled>📤 Transmit</button>
@@ -207,7 +221,8 @@
 
     <div class="note">
       Keep this device's speaker near the other device's microphone, and keep both screens awake.
-      The sender <b>loops automatically</b> — leave it playing until the receiver says <b>Done</b>, then tap Stop.
+      The sender <b>loops automatically</b> — leave it playing until the receiver shows <b>✅ received</b>, then tap Stop.
+      <br><b>⚡ Turbo</b> is ~8× faster but likes the devices close and a quiet-ish room; switch to <b>🛡️ Safe</b> if a transfer won't finish.
     </div>
     <div class="log" id="sendLog"></div>
   </section>
@@ -244,11 +259,12 @@
   </section>
 
   <footer>
-    🐦 Chirpy · data-over-sound via <span class="pill">ggwave</span> · works offline once loaded
+    🐦 Chirpy · data-over-sound · <span class="pill">⚡ Turbo modem</span> + <span class="pill">ggwave</span> · works offline
   </footer>
 </div>
 
 <script src="ggwave.js"></script>
+<script src="turbo.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
